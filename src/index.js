@@ -1,7 +1,6 @@
 import { connect } from "cloudflare:sockets";
 
 const DEFAULT_PROXY = "103.149.75.82:1080";
-const DEFAULT_TARGET = "https://media.ctgfun.com";
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -35,6 +34,61 @@ function decodeChunked(body) {
     i = start + size + 2;
   }
   return out || body;
+}
+
+function normalizeTargetUrl(raw) {
+  const s = (raw || "").trim();
+  if (!s) return null;
+  const withProto = /^https?:\/\//i.test(s) ? s : `https://${s}`;
+  try {
+    return new URL(withProto).toString();
+  } catch {
+    return null;
+  }
+}
+
+function parseProxy(raw) {
+  const cleaned = (raw || DEFAULT_PROXY).trim().replace(/^socks4a?:\/\//i, "");
+  const [host, portStr] = cleaned.split(":");
+  const port = Number(portStr || 1080);
+  if (!host || Number.isNaN(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid proxy format: ${raw}`);
+  }
+  return { proxyHost: host, proxyPort: port };
+}
+
+async function extractParams(request, url) {
+  let targetRaw = url.searchParams.get("url") || url.searchParams.get("target") || "";
+  let proxyRaw = url.searchParams.get("proxy") || "";
+
+  if (request.method === "POST") {
+    try {
+      const body = await request.json();
+      if (!targetRaw && (body?.url || body?.target)) {
+        targetRaw = String(body.url || body.target);
+      }
+      if (!proxyRaw && body?.proxy) {
+        proxyRaw = String(body.proxy);
+      }
+    } catch {}
+  }
+
+  return {
+    targetUrl: normalizeTargetUrl(targetRaw),
+    proxyRaw: proxyRaw || DEFAULT_PROXY,
+  };
+}
+
+function jsonResp(obj, status = 200) {
+  const bodyBytes = new TextEncoder().encode(JSON.stringify(obj, null, 2));
+  return new Response(bodyBytes, {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": String(bodyBytes.length),
+      "Cache-Control": "no-store",
+    },
+  });
 }
 
 async function resolveIPv4(hostname) {
@@ -107,7 +161,7 @@ async function httpGetViaSocks4({ proxyHost, proxyPort, destIp, destHost, destPa
     const rawText = decoder.decode(concatBytes(respChunks));
     const sepIdx = rawText.indexOf("\r\n\r\n");
     if (sepIdx === -1) {
-      return { statusLine: "INVALID_HTTP", headersRaw: "", body: rawText };
+      return { statusLine: "INVALID_HTTP", parsedBody: rawText };
     }
 
     const headersRaw = rawText.slice(0, sepIdx);
@@ -132,14 +186,20 @@ async function httpGetViaSocks4({ proxyHost, proxyPort, destIp, destHost, destPa
 }
 
 async function handleBdExec(request, url) {
-  const target = url.searchParams.get("target") || DEFAULT_TARGET;
+  const { targetUrl } = await extractParams(request, url);
+  if (!targetUrl) {
+    return jsonResp(
+      { error: "Missing or invalid 'url' parameter. Example: /bd-exec?url=https://example.com" },
+      400
+    );
+  }
 
   const result = {
     bd_exec_colo: request.cf?.colo || "unknown",
     requester_ip_seen: request.headers.get("cf-connecting-ip") || "unknown",
     requester_country: request.cf?.country || "unknown",
     worker_outbound_info: null,
-    target_url: target,
+    target_url: targetUrl,
     direct_fetch_result: null,
   };
 
@@ -154,7 +214,7 @@ async function handleBdExec(request, url) {
 
   try {
     const t0 = Date.now();
-    const targetRes = await fetch(target, {
+    const targetRes = await fetch(targetUrl, {
       method: "GET",
       redirect: "manual",
       signal: AbortSignal.timeout(12000),
@@ -170,31 +230,31 @@ async function handleBdExec(request, url) {
     result.direct_fetch_result = `FAILED: ${e.message}`;
   }
 
-  const bodyStr = JSON.stringify(result, null, 2);
-  const bodyBytes = new TextEncoder().encode(bodyStr);
-
-  return new Response(bodyBytes, {
-    status: 200,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Content-Length": String(bodyBytes.length),
-      "Cache-Control": "no-store",
-    },
-  });
+  return jsonResp(result, 200);
 }
 
 async function handleTrigger(request, url) {
-  const proxyParam = (url.searchParams.get("proxy") || DEFAULT_PROXY).trim();
-  const target = (url.searchParams.get("target") || DEFAULT_TARGET).trim();
-  const [proxyHost, portStr] = proxyParam.split(":");
-  const proxyPort = Number(portStr || 1080);
+  const { targetUrl, proxyRaw } = await extractParams(request, url);
+  if (!targetUrl) {
+    return jsonResp(
+      { error: "Missing or invalid 'url' parameter. Example: /trigger?url=https://example.com" },
+      400
+    );
+  }
+
+  let proxyHost, proxyPort;
+  try {
+    ({ proxyHost, proxyPort } = parseProxy(proxyRaw));
+  } catch (e) {
+    return jsonResp({ error: e.message }, 400);
+  }
 
   const report = {
     trigger_colo: request.cf?.colo || "unknown",
     proxy_used: `${proxyHost}:${proxyPort}`,
     worker_host: url.hostname,
     worker_anycast_ip: null,
-    target_url: target,
+    target_url: targetUrl,
     bd_exec_http_status: null,
     bd_exec_response: null,
     error: null,
@@ -209,7 +269,7 @@ async function handleTrigger(request, url) {
       proxyPort,
       destIp: workerIp,
       destHost: url.hostname,
-      destPath: `/bd-exec?target=${encodeURIComponent(target)}`,
+      destPath: `/bd-exec?url=${encodeURIComponent(targetUrl)}`,
     });
 
     report.bd_exec_http_status = resp.statusLine;
@@ -218,13 +278,7 @@ async function handleTrigger(request, url) {
     report.error = e.message;
   }
 
-  return new Response(JSON.stringify(report, null, 2), {
-    status: 200,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-    },
-  });
+  return jsonResp(report, 200);
 }
 
 export default {
@@ -239,23 +293,13 @@ export default {
       return handleTrigger(request, url);
     }
 
-    return new Response(
-      JSON.stringify(
-        {
-          usage: {
-            trigger_via_bd_proxy: `${url.origin}/trigger`,
-            custom_target: `${url.origin}/trigger?target=http://media.ctgfun.com`,
-            custom_proxy: `${url.origin}/trigger?proxy=103.149.75.82:1080&target=https://media.ctgfun.com`,
-            direct_bd_exec: `${url.origin}/bd-exec`,
-          },
-        },
-        null,
-        2
-      ),
-      {
-        status: 200,
-        headers: { "Content-Type": "application/json; charset=utf-8" },
-      }
-    );
+    return jsonResp({
+      usage: {
+        get_trigger: `${url.origin}/trigger?url=https://example.com`,
+        get_trigger_custom_proxy: `${url.origin}/trigger?url=https://example.com&proxy=103.149.75.82:1080`,
+        post_trigger: `POST ${url.origin}/trigger  body: {"url":"https://example.com","proxy":"103.149.75.82:1080"}`,
+        direct_bd_exec: `${url.origin}/bd-exec?url=https://example.com`,
+      },
+    });
   },
 };
