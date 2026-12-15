@@ -3,6 +3,6 @@
   "main": "src/index.js",
   "compatibility_date": "2026-01-22",
   "placement": {
-    "host": "103.149.75.82:1080"
+    "hostname": "www.buet.ac.bd"
   }
 }
