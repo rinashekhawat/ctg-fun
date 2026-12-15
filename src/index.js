@@ -69,6 +69,9 @@ async function extractParams(request, url) {
     start: url.searchParams.get("start"),
     end: url.searchParams.get("end"),
     secret: url.searchParams.get("secret") || "",
+    mb: url.searchParams.get("mb"),
+    streams: url.searchParams.get("streams"),
+    checkpointMb: url.searchParams.get("checkpoint_mb"),
   };
 
   if (request.method === "POST") {
@@ -84,6 +87,9 @@ async function extractParams(request, url) {
       if (out.start == null && body?.start != null) out.start = body.start;
       if (out.end == null && body?.end != null) out.end = body.end;
       if (!out.secret && body?.secret) out.secret = String(body.secret);
+      if (out.mb == null && body?.mb != null) out.mb = body.mb;
+      if (out.streams == null && body?.streams != null) out.streams = body.streams;
+      if (out.checkpointMb == null && body?.checkpoint_mb != null) out.checkpointMb = body.checkpoint_mb;
     } catch {}
   }
 
@@ -98,6 +104,9 @@ async function extractParams(request, url) {
     start: out.start != null && out.start !== "" ? Number(out.start) : null,
     end: out.end != null && out.end !== "" ? Number(out.end) : null,
     secret: out.secret,
+    mb: out.mb != null && out.mb !== "" ? Number(out.mb) : null,
+    streams: out.streams != null && out.streams !== "" ? Number(out.streams) : null,
+    checkpointMb: out.checkpointMb != null && out.checkpointMb !== "" ? Number(out.checkpointMb) : null,
   };
 }
 
@@ -200,6 +209,151 @@ async function httpGetViaSocks4({ proxyHost, proxyPort, destIp, destHost, destPa
       socket.close();
     } catch {}
   }
+}
+
+// 0. Pure Null-Sink Speed Benchmark (Upstream -> Worker DAC only, save & forget)
+async function handleBdSpeed(request, url) {
+  const { targetUrl, mb, streams, checkpointMb, start } = await extractParams(request, url);
+  if (!targetUrl) return jsonResp({ ok: false, error: "Missing 'url'" }, 400);
+
+  const colo = request.cf?.colo || "unknown";
+  const streamCount = Math.min(Math.max(Math.floor(streams || 1), 1), 6);
+  const totalMb = Math.min(Math.max(mb || 100, 5), 400);
+  const cpMb = Math.min(Math.max(checkpointMb || 25, 5), totalMb);
+  const baseStart = start != null && !Number.isNaN(start) && start >= 0 ? start : 0;
+
+  const totalTargetBytes = Math.floor(totalMb * 1024 * 1024);
+  const perStreamBytes = Math.floor(totalTargetBytes / streamCount);
+  const cpStepBytes = Math.floor(cpMb * 1024 * 1024);
+
+  let totalBytesRead = 0;
+  let nextCpBytes = cpStepBytes;
+  const checkpoints = [];
+
+  const tGlobalStart = Date.now();
+  let lastCpTime = tGlobalStart;
+  let lastCpBytes = 0;
+
+  const recordCheckpoints = () => {
+    while (totalBytesRead >= nextCpBytes) {
+      const now = Date.now();
+      const intervalMs = Math.max(now - lastCpTime, 1);
+      const elapsedMs = Math.max(now - tGlobalStart, 1);
+      const deltaBytes = totalBytesRead - lastCpBytes;
+
+      checkpoints.push({
+        at_mb: Number((totalBytesRead / (1024 * 1024)).toFixed(1)),
+        elapsed_s: Number((elapsedMs / 1000).toFixed(2)),
+        interval_mb_s: Number(((deltaBytes / (1024 * 1024)) / (intervalMs / 1000)).toFixed(2)),
+        avg_mb_s: Number(((totalBytesRead / (1024 * 1024)) / (elapsedMs / 1000)).toFixed(2)),
+      });
+
+      lastCpTime = now;
+      lastCpBytes = totalBytesRead;
+      nextCpBytes += cpStepBytes;
+    }
+  };
+
+  const runOneStream = async (idx) => {
+    const sStart = baseStart + idx * perStreamBytes;
+    const sEnd = sStart + perStreamBytes - 1;
+    const sT0 = Date.now();
+    let reader = null;
+    let streamBytes = 0;
+
+    try {
+      const res = await fetch(targetUrl, {
+        method: "GET",
+        headers: {
+          Range: `bytes=${sStart}-${sEnd}`,
+          "Accept-Encoding": "identity",
+          "User-Agent": "Mozilla/5.0",
+        },
+        redirect: "follow",
+        signal: AbortSignal.timeout(90000),
+      });
+
+      const ttfbMs = Date.now() - sT0;
+      if (!res.ok && res.status !== 206) {
+        try {
+          await res.body?.cancel();
+        } catch {}
+        return {
+          stream: idx + 1,
+          ok: false,
+          status: res.status,
+          ttfb_ms: ttfbMs,
+          error: `Upstream HTTP ${res.status}`,
+        };
+      }
+
+      const tReadStart = Date.now();
+      reader = res.body.getReader();
+
+      while (streamBytes < perStreamBytes) {
+        const { value, done } = await reader.read();
+        if (done) break;
+
+        // Read, count, and immediately drop reference (zero RAM)
+        const take = Math.min(value.byteLength, perStreamBytes - streamBytes);
+        streamBytes += take;
+        totalBytesRead += take;
+        recordCheckpoints();
+
+        if (streamBytes >= perStreamBytes) {
+          try {
+            await reader.cancel();
+          } catch {}
+          break;
+        }
+      }
+
+      const dlMs = Math.max(Date.now() - tReadStart, 1);
+      const mbRead = streamBytes / (1024 * 1024);
+
+      return {
+        stream: idx + 1,
+        ok: true,
+        status: res.status,
+        range_honored: res.status === 206,
+        mb_read: Number(mbRead.toFixed(2)),
+        ttfb_ms: ttfbMs,
+        download_ms: dlMs,
+        speed_mb_s: Number((mbRead / (dlMs / 1000)).toFixed(2)),
+      };
+    } catch (e) {
+      try {
+        await reader?.cancel();
+      } catch {}
+      return {
+        stream: idx + 1,
+        ok: false,
+        mb_read: Number((streamBytes / (1024 * 1024)).toFixed(2)),
+        error: e.message,
+      };
+    }
+  };
+
+  const perStream = await Promise.all(
+    Array.from({ length: streamCount }, (_, i) => runOneStream(i))
+  );
+
+  const totalMs = Math.max(Date.now() - tGlobalStart, 1);
+  const totalMbRead = totalBytesRead / (1024 * 1024);
+  const avgMbS = totalMbRead / (totalMs / 1000);
+
+  return jsonResp({
+    ok: perStream.some((s) => s.ok),
+    colo,
+    streams: streamCount,
+    requested_mb: totalMb,
+    total_mb_read: Number(totalMbRead.toFixed(2)),
+    total_time_s: Number((totalMs / 1000).toFixed(2)),
+    avg_speed_mb_s: Number(avgMbS.toFixed(2)),
+    avg_speed_mbps: Number((avgMbS * 8).toFixed(1)),
+    checkpoints,
+    per_stream: perStream,
+  });
 }
 
 // 1. File size & Range check from BD colo
@@ -315,7 +469,6 @@ async function handleBdTcpPush(request, url) {
     socket = connect({ hostname: tcpHost, port: tcpPort });
     await withTimeout(socket.opened, 12000, `TCP connect to ${tcpHost}:${tcpPort} timed out`);
 
-    // 1-line JSON handshake header
     const writer = socket.writable.getWriter();
     const handshake = new TextEncoder().encode(
       JSON.stringify({
@@ -329,7 +482,6 @@ async function handleBdTcpPush(request, url) {
     await writer.write(handshake);
     writer.releaseLock();
 
-    // Direct stream pipe (zero RAM buffering, auto closes socket on EOF)
     await upstream.body.pipeTo(socket.writable);
 
     return jsonResp({
@@ -545,6 +697,7 @@ export default {
   async fetch(request) {
     const url = new URL(request.url);
 
+    if (url.pathname === "/bd-speed") return handleBdSpeed(request, url);
     if (url.pathname === "/bd-meta") return handleBdMeta(request, url);
     if (url.pathname === "/bd-tcp-push") return handleBdTcpPush(request, url);
     if (url.pathname === "/bd-push") return handleBdPush(request, url);
@@ -552,7 +705,7 @@ export default {
     if (url.pathname === "/trigger") return handleTrigger(request, url);
 
     return jsonResp({
-      endpoints: ["/bd-meta", "/bd-tcp-push", "/bd-push", "/bd-exec", "/trigger"],
+      endpoints: ["/bd-speed", "/bd-meta", "/bd-tcp-push", "/bd-push", "/bd-exec", "/trigger"],
     });
   },
 };
