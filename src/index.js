@@ -11,27 +11,141 @@ function json(data, status = 200) {
   });
 }
 
-function allowedHost(host, env) {
-  const hosts = (env.ALLOWED_HOSTS || env.ORIGIN_HOST || "")
+function getAllowedHosts(env) {
+  return (env.ALLOWED_HOSTS || env.ORIGIN_HOST || "")
     .split(",")
-    .map(x => x.trim().toLowerCase())
+    .map(host => host.trim().toLowerCase())
     .filter(Boolean);
+}
 
-  return hosts.includes(host.toLowerCase());
+function allowedHost(host, env) {
+  return getAllowedHosts(env).includes(host.toLowerCase());
+}
+
+function workerInfo(request) {
+  return {
+    colo: request.cf?.colo || "unknown",
+    country: request.cf?.country || "unknown",
+    placement: request.headers.get("cf-placement") || "not-reported",
+    ray: request.headers.get("cf-ray") || "unknown"
+  };
+}
+
+async function checkOutboundIP() {
+  const response = await fetch("https://ipinfo.io/json", {
+    headers: {
+      "Accept": "application/json"
+    },
+    redirect: "error"
+  });
+
+  if (!response.ok) {
+    throw new Error(`IP lookup returned HTTP ${response.status}`);
+  }
+
+  const data = await response.json();
+
+  return {
+    ip: data.ip || null,
+    city: data.city || null,
+    region: data.region || null,
+    country: data.country || null,
+    org: data.org || null
+  };
+}
+
+async function checkOrigin(host) {
+  const started = Date.now();
+
+  const response = await fetch(`https://${host}/`, {
+    method: "HEAD",
+    redirect: "manual",
+    headers: {
+      "User-Agent": "Mozilla/5.0",
+      "Accept": "*/*"
+    }
+  });
+
+  const result = {
+    status: response.status,
+    statusText: response.statusText,
+    durationMs: Date.now() - started,
+    location: response.headers.get("Location"),
+    contentType: response.headers.get("Content-Type"),
+    server: response.headers.get("Server"),
+    acceptRanges: response.headers.get("Accept-Ranges")
+  };
+
+  await response.body?.cancel();
+
+  return result;
 }
 
 export default {
   async fetch(request, env) {
     const incoming = new URL(request.url);
+    const info = workerInfo(request);
 
+    // Basic health check
     if (incoming.pathname === "/health") {
       return json({
         status: "online",
-        colo: request.cf?.colo || "unknown",
-        origin: env.ORIGIN_HOST
+        worker: info,
+        origin: env.ORIGIN_HOST || null,
+        note: "colo identifies Worker execution location, not outbound IP location."
       });
     }
 
+    // Outbound IP and origin connectivity diagnostics
+    if (incoming.pathname === "/diagnostics") {
+      if (!env.ORIGIN_HOST) {
+        return json({
+          error: "ORIGIN_HOST is not configured"
+        }, 500);
+      }
+
+      const [ipResult, originResult] = await Promise.allSettled([
+        checkOutboundIP(),
+        checkOrigin(env.ORIGIN_HOST)
+      ]);
+
+      return json({
+        status: "diagnostics_complete",
+
+        workerExecution: info,
+
+        outboundIP: ipResult.status === "fulfilled"
+          ? {
+              success: true,
+              ...ipResult.value,
+              note: "Location is based on external IP geolocation, not a guaranteed physical colo."
+            }
+          : {
+              success: false,
+              error: String(ipResult.reason)
+            },
+
+        originProbe: originResult.status === "fulfilled"
+          ? {
+              success: true,
+              host: env.ORIGIN_HOST,
+              ...originResult.value
+            }
+          : {
+              success: false,
+              host: env.ORIGIN_HOST,
+              error: String(originResult.reason)
+            },
+
+        limitations: [
+          "Worker code cannot select DAC directly.",
+          "Outbound IP geolocation does not prove BDIX routing.",
+          "The IP lookup destination may use a different route from the media origin."
+        ]
+      });
+    }
+
+    // Only GET and HEAD are supported
     if (!["GET", "HEAD"].includes(request.method)) {
       return json({
         error: "Only GET and HEAD are supported"
@@ -46,19 +160,35 @@ export default {
 
     if (!incoming.pathname.startsWith("/download/")) {
       return json({
-        error: "Use /download/<filename-or-path>"
+        error: "Use /download/<filename-or-path>",
+        availableEndpoints: [
+          "/health",
+          "/diagnostics",
+          "/download/<filename-or-path>"
+        ]
       }, 404);
     }
 
     const originHost = env.ORIGIN_HOST.toLowerCase();
 
-    let target = new URL(
-      incoming.pathname.slice("/download".length) +
-      incoming.search,
-      `https://${originHost}`
-    );
+    let target;
 
-    if (!allowedHost(target.hostname, env)) {
+    try {
+      target = new URL(
+        incoming.pathname.slice("/download".length) +
+        incoming.search,
+        `https://${originHost}`
+      );
+    } catch {
+      return json({
+        error: "Invalid download URL"
+      }, 400);
+    }
+
+    if (
+      target.protocol !== "https:" ||
+      !allowedHost(target.hostname, env)
+    ) {
       return json({
         error: "Invalid origin hostname"
       }, 403);
@@ -66,6 +196,7 @@ export default {
 
     const headers = new Headers();
 
+    // Forward range and conditional request headers
     for (const name of [
       "range",
       "if-range",
@@ -73,10 +204,17 @@ export default {
       "if-modified-since"
     ]) {
       const value = request.headers.get(name);
-      if (value) headers.set(name, value);
+
+      if (value) {
+        headers.set(name, value);
+      }
     }
 
-    headers.set("Accept", request.headers.get("Accept") || "*/*");
+    headers.set(
+      "Accept",
+      request.headers.get("Accept") || "*/*"
+    );
+
     headers.set("Accept-Encoding", "identity");
     headers.set("User-Agent", "Mozilla/5.0");
     headers.set("Referer", `https://${originHost}/`);
@@ -101,17 +239,23 @@ export default {
         upstream = await fetch(target.toString(), {
           method,
           headers,
-          redirect: "manual"
+          redirect: "manual",
+          signal: request.signal
         });
 
-        const isRedirect = [301, 302, 303, 307, 308]
-          .includes(upstream.status);
+        const isRedirect = [
+          301, 302, 303, 307, 308
+        ].includes(upstream.status);
 
-        if (!isRedirect) break;
+        if (!isRedirect) {
+          break;
+        }
 
         const location = upstream.headers.get("Location");
 
-        if (!location) break;
+        if (!location) {
+          break;
+        }
 
         if (i === maxRedirects) {
           await upstream.body?.cancel();
@@ -160,9 +304,15 @@ export default {
       }
 
       outputHeaders.set("cache-control", "no-store");
+
       outputHeaders.set(
-        "x-relay-colo",
-        request.cf?.colo || "unknown"
+        "x-worker-colo",
+        info.colo
+      );
+
+      outputHeaders.set(
+        "x-worker-placement",
+        info.placement
       );
 
       return new Response(
@@ -176,7 +326,8 @@ export default {
     } catch (error) {
       return json({
         error: "Upstream connection failed",
-        detail: String(error)
+        detail: String(error),
+        worker: info
       }, 502);
     }
   }
