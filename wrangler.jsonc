@@ -1,0 +1,8 @@
+{
+  "name": "bd-check",
+  "main": "src/index.js",
+  "compatibility_date": "2026-01-22",
+  "placement": {
+    "hostname": "media.ctgfun.com"
+  }
+}
