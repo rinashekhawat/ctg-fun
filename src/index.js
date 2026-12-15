@@ -62,6 +62,10 @@ async function extractParams(request, url) {
     url: url.searchParams.get("url") || url.searchParams.get("target") || "",
     proxy: url.searchParams.get("proxy") || "",
     dest: url.searchParams.get("dest") || "",
+    tcpHost: url.searchParams.get("tcp_host") || "",
+    tcpPort: url.searchParams.get("tcp_port") || "",
+    streamId: url.searchParams.get("stream_id") || "1",
+    connId: url.searchParams.get("conn_id") || "",
     start: url.searchParams.get("start"),
     end: url.searchParams.get("end"),
     secret: url.searchParams.get("secret") || "",
@@ -73,6 +77,10 @@ async function extractParams(request, url) {
       if (!out.url && (body?.url || body?.target)) out.url = String(body.url || body.target);
       if (!out.proxy && body?.proxy) out.proxy = String(body.proxy);
       if (!out.dest && body?.dest) out.dest = String(body.dest);
+      if (!out.tcpHost && body?.tcp_host) out.tcpHost = String(body.tcp_host);
+      if (!out.tcpPort && body?.tcp_port != null) out.tcpPort = String(body.tcp_port);
+      if (body?.stream_id != null) out.streamId = String(body.stream_id);
+      if (!out.connId && body?.conn_id) out.connId = String(body.conn_id);
       if (out.start == null && body?.start != null) out.start = body.start;
       if (out.end == null && body?.end != null) out.end = body.end;
       if (!out.secret && body?.secret) out.secret = String(body.secret);
@@ -83,8 +91,12 @@ async function extractParams(request, url) {
     targetUrl: normalizeTargetUrl(out.url),
     destUrl: normalizeTargetUrl(out.dest),
     proxyRaw: out.proxy || DEFAULT_PROXY,
-    start: out.start != null ? Number(out.start) : null,
-    end: out.end != null ? Number(out.end) : null,
+    tcpHost: String(out.tcpHost || "").trim(),
+    tcpPort: out.tcpPort !== "" ? Number(out.tcpPort) : null,
+    streamId: Number(out.streamId || 1),
+    connId: String(out.connId || ""),
+    start: out.start != null && out.start !== "" ? Number(out.start) : null,
+    end: out.end != null && out.end !== "" ? Number(out.end) : null,
     secret: out.secret,
   };
 }
@@ -214,7 +226,6 @@ async function handleBdMeta(request, url) {
     const contentType = res.headers.get("content-type") || "application/octet-stream";
     const finalUrl = res.url || targetUrl;
 
-    // Close body immediately without downloading
     try {
       await res.body?.cancel();
     } catch {}
@@ -249,7 +260,103 @@ async function handleBdMeta(request, url) {
   }
 }
 
-// 2. Stream a byte-range chunk directly from source -> Colab Tunnel (zero RAM buffering)
+// 2. Raw TCP Stream Push via Pinggy (No 100 MB limit + automatic TCP backpressure)
+async function handleBdTcpPush(request, url) {
+  const { targetUrl, tcpHost, tcpPort, streamId, connId, start, end, secret } =
+    await extractParams(request, url);
+
+  if (!targetUrl || !tcpHost || !tcpPort || Number.isNaN(tcpPort)) {
+    return jsonResp({ ok: false, error: "Missing 'url', 'tcp_host', or 'tcp_port'" }, 400);
+  }
+
+  const startByte = start != null && !Number.isNaN(start) ? start : 0;
+  const endByte = end != null && !Number.isNaN(end) ? end : null;
+  const colo = request.cf?.colo || "unknown";
+  const t0 = Date.now();
+
+  let socket = null;
+  let upstream = null;
+
+  try {
+    const reqHeaders = {
+      "Accept-Encoding": "identity",
+      "User-Agent": "Mozilla/5.0",
+    };
+
+    if (endByte != null) {
+      reqHeaders.Range = `bytes=${startByte}-${endByte}`;
+    } else if (startByte > 0) {
+      reqHeaders.Range = `bytes=${startByte}-`;
+    }
+
+    upstream = await fetch(targetUrl, {
+      method: "GET",
+      headers: reqHeaders,
+      redirect: "follow",
+    });
+
+    if (!upstream.ok && upstream.status !== 206) {
+      try {
+        await upstream.body?.cancel();
+      } catch {}
+      return jsonResp({ ok: false, colo, error: `Upstream HTTP ${upstream.status}` }, 502);
+    }
+
+    if (upstream.status === 200 && startByte > 0) {
+      try {
+        await upstream.body?.cancel();
+      } catch {}
+      return jsonResp(
+        { ok: false, colo, error: "Upstream ignored Range header on resume (returned 200)" },
+        502
+      );
+    }
+
+    socket = connect({ hostname: tcpHost, port: tcpPort });
+    await withTimeout(socket.opened, 12000, `TCP connect to ${tcpHost}:${tcpPort} timed out`);
+
+    // 1-line JSON handshake header
+    const writer = socket.writable.getWriter();
+    const handshake = new TextEncoder().encode(
+      JSON.stringify({
+        secret: secret || "",
+        stream_id: streamId,
+        conn_id: connId,
+        start: startByte,
+        end: endByte,
+      }) + "\n"
+    );
+    await writer.write(handshake);
+    writer.releaseLock();
+
+    // Direct stream pipe (zero RAM buffering, auto closes socket on EOF)
+    await upstream.body.pipeTo(socket.writable);
+
+    return jsonResp({
+      ok: true,
+      colo,
+      stream_id: streamId,
+      conn_id: connId,
+      upstream_status: upstream.status,
+      start_offset: startByte,
+      end_offset: endByte,
+      time_ms: Date.now() - t0,
+    });
+  } catch (e) {
+    try {
+      await upstream?.body?.cancel();
+    } catch {}
+    try {
+      socket?.close();
+    } catch {}
+    return jsonResp(
+      { ok: false, colo, stream_id: streamId, conn_id: connId, error: e.message, time_ms: Date.now() - t0 },
+      502
+    );
+  }
+}
+
+// 3. Legacy HTTP chunked push (kept for compatibility)
 async function handleBdPush(request, url) {
   const { targetUrl, destUrl, start, end, secret } = await extractParams(request, url);
   if (!targetUrl || !destUrl) {
@@ -439,12 +546,13 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/bd-meta") return handleBdMeta(request, url);
+    if (url.pathname === "/bd-tcp-push") return handleBdTcpPush(request, url);
     if (url.pathname === "/bd-push") return handleBdPush(request, url);
     if (url.pathname === "/bd-exec") return handleBdExec(request, url);
     if (url.pathname === "/trigger") return handleTrigger(request, url);
 
     return jsonResp({
-      endpoints: ["/bd-meta", "/bd-push", "/bd-exec", "/trigger"],
+      endpoints: ["/bd-meta", "/bd-tcp-push", "/bd-push", "/bd-exec", "/trigger"],
     });
   },
 };
