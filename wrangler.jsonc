@@ -1,8 +1,0 @@
-{
-  "name": "ctg-fun",
-  "main": "src/index.js",
-  "compatibility_date": "2026-01-22",
-  "placement": {
-    "hostname": "www.buet.ac.bd"
-  }
-}
