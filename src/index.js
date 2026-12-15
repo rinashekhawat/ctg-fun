@@ -1,334 +1,261 @@
+import { connect } from "cloudflare:sockets";
 
-const JSON_HEADERS = {
-  "content-type": "application/json; charset=utf-8",
-  "cache-control": "no-store"
-};
+const DEFAULT_PROXY = "103.149.75.82:1080";
+const DEFAULT_TARGET = "https://media.ctgfun.com";
 
-function json(data, status = 200) {
-  return new Response(JSON.stringify(data, null, 2), {
-    status,
-    headers: JSON_HEADERS
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} (${ms}ms)`)), ms);
   });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-function getAllowedHosts(env) {
-  return (env.ALLOWED_HOSTS || env.ORIGIN_HOST || "")
-    .split(",")
-    .map(host => host.trim().toLowerCase())
-    .filter(Boolean);
+function concatBytes(arrays) {
+  const total = arrays.reduce((sum, a) => sum + a.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const a of arrays) {
+    out.set(a, offset);
+    offset += a.length;
+  }
+  return out;
 }
 
-function allowedHost(host, env) {
-  return getAllowedHosts(env).includes(host.toLowerCase());
+function decodeChunked(body) {
+  let out = "";
+  let i = 0;
+  while (i < body.length) {
+    const crlf = body.indexOf("\r\n", i);
+    if (crlf === -1) break;
+    const size = parseInt(body.slice(i, crlf).trim().split(";")[0], 16);
+    if (Number.isNaN(size) || size === 0) break;
+    const start = crlf + 2;
+    out += body.slice(start, start + size);
+    i = start + size + 2;
+  }
+  return out || body;
 }
 
-function workerInfo(request) {
-  return {
-    colo: request.cf?.colo || "unknown",
-    country: request.cf?.country || "unknown",
-    placement: request.headers.get("cf-placement") || "not-reported",
-    ray: request.headers.get("cf-ray") || "unknown"
-  };
+async function resolveIPv4(hostname) {
+  const res = await fetch(
+    `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(hostname)}&type=A`,
+    {
+      headers: { Accept: "application/dns-json" },
+      signal: AbortSignal.timeout(6000),
+    }
+  );
+  const data = await res.json();
+  const ans = (data.Answer || []).find((a) => a.type === 1 && a.data);
+  if (!ans) throw new Error(`A record not found for ${hostname}`);
+  return ans.data;
 }
 
-async function checkOutboundIP() {
-  const response = await fetch("https://ipinfo.io/json", {
-    headers: {
-      "Accept": "application/json"
-    },
-    redirect: "error"
-  });
-
-  if (!response.ok) {
-    throw new Error(`IP lookup returned HTTP ${response.status}`);
+async function httpGetViaSocks4({ proxyHost, proxyPort, destIp, destHost, destPath }) {
+  const ipParts = destIp.split(".").map(Number);
+  if (ipParts.length !== 4 || ipParts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+    throw new Error(`Invalid destination IPv4: ${destIp}`);
   }
 
-  const data = await response.json();
+  const socket = connect({ hostname: proxyHost, port: proxyPort });
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
 
-  return {
-    ip: data.ip || null,
-    city: data.city || null,
-    region: data.region || null,
-    country: data.country || null,
-    org: data.org || null
-  };
+  try {
+    await withTimeout(socket.opened, 8000, "Stage 1 TCP connect to SOCKS4 proxy timed out");
+
+    const writer = socket.writable.getWriter();
+    const reader = socket.readable.getReader();
+
+    // SOCKS4 CONNECT packet: VN=0x04, CD=0x01, PORT=80 (0x00, 0x50), IP=4 bytes, USERID=null (0x00)
+    const handshake = new Uint8Array([0x04, 0x01, 0x00, 0x50, ...ipParts, 0x00]);
+    await writer.write(handshake);
+
+    let socksBuf = new Uint8Array(0);
+    while (socksBuf.length < 8) {
+      const { value, done } = await withTimeout(reader.read(), 10000, "SOCKS4 handshake reply timed out");
+      if (done) throw new Error("SOCKS4 proxy closed connection before 8-byte reply");
+      socksBuf = concatBytes([socksBuf, value]);
+    }
+
+    if (socksBuf[1] !== 0x5a) {
+      throw new Error(`SOCKS4 request rejected by proxy (reply code: 0x${socksBuf[1].toString(16)})`);
+    }
+
+    const rawHttpReq =
+      `GET ${destPath} HTTP/1.1\r\n` +
+      `Host: ${destHost}\r\n` +
+      `User-Agent: CF-SOCKS4-Trigger/1.0\r\n` +
+      `Accept: application/json\r\n` +
+      `Connection: close\r\n\r\n`;
+
+    await writer.write(encoder.encode(rawHttpReq));
+
+    const respChunks = [];
+    if (socksBuf.length > 8) {
+      respChunks.push(socksBuf.slice(8));
+    }
+
+    let totalBytes = respChunks.reduce((s, c) => s + c.length, 0);
+    while (totalBytes < 512 * 1024) {
+      const { value, done } = await withTimeout(reader.read(), 18000, "Waiting for /bd-exec response timed out");
+      if (done) break;
+      respChunks.push(value);
+      totalBytes += value.length;
+    }
+
+    const rawText = decoder.decode(concatBytes(respChunks));
+    const sepIdx = rawText.indexOf("\r\n\r\n");
+    if (sepIdx === -1) {
+      return { statusLine: "INVALID_HTTP", headersRaw: "", body: rawText };
+    }
+
+    const headersRaw = rawText.slice(0, sepIdx);
+    let body = rawText.slice(sepIdx + 4);
+    const statusLine = headersRaw.split("\r\n")[0];
+
+    if (/transfer-encoding:\s*chunked/i.test(headersRaw)) {
+      body = decodeChunked(body);
+    }
+
+    let parsedBody = body;
+    try {
+      parsedBody = JSON.parse(body);
+    } catch {}
+
+    return { statusLine, parsedBody };
+  } finally {
+    try {
+      socket.close();
+    } catch {}
+  }
 }
 
-async function checkOrigin(host) {
-  const started = Date.now();
-
-  const response = await fetch(`https://${host}/`, {
-    method: "HEAD",
-    redirect: "manual",
-    headers: {
-      "User-Agent": "Mozilla/5.0",
-      "Accept": "*/*"
-    }
-  });
+async function handleBdExec(request, url) {
+  const target = url.searchParams.get("target") || DEFAULT_TARGET;
 
   const result = {
-    status: response.status,
-    statusText: response.statusText,
-    durationMs: Date.now() - started,
-    location: response.headers.get("Location"),
-    contentType: response.headers.get("Content-Type"),
-    server: response.headers.get("Server"),
-    acceptRanges: response.headers.get("Accept-Ranges")
+    bd_exec_colo: request.cf?.colo || "unknown",
+    requester_ip_seen: request.headers.get("cf-connecting-ip") || "unknown",
+    requester_country: request.cf?.country || "unknown",
+    worker_outbound_info: null,
+    target_url: target,
+    direct_fetch_result: null,
   };
 
-  await response.body?.cancel();
+  try {
+    const ipRes = await fetch("https://api.country.is/", {
+      signal: AbortSignal.timeout(5000),
+    });
+    result.worker_outbound_info = await ipRes.json();
+  } catch (e) {
+    result.worker_outbound_info = `FAILED: ${e.message}`;
+  }
 
-  return result;
+  try {
+    const t0 = Date.now();
+    const targetRes = await fetch(target, {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(12000),
+    });
+    const text = await targetRes.text();
+    result.direct_fetch_result = {
+      status: targetRes.status,
+      time_ms: Date.now() - t0,
+      location: targetRes.headers.get("location") || null,
+      snippet: text.trim().slice(0, 200).replace(/\s+/g, " "),
+    };
+  } catch (e) {
+    result.direct_fetch_result = `FAILED: ${e.message}`;
+  }
+
+  const bodyStr = JSON.stringify(result, null, 2);
+  const bodyBytes = new TextEncoder().encode(bodyStr);
+
+  return new Response(bodyBytes, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": String(bodyBytes.length),
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+async function handleTrigger(request, url) {
+  const proxyParam = (url.searchParams.get("proxy") || DEFAULT_PROXY).trim();
+  const target = (url.searchParams.get("target") || DEFAULT_TARGET).trim();
+  const [proxyHost, portStr] = proxyParam.split(":");
+  const proxyPort = Number(portStr || 1080);
+
+  const report = {
+    trigger_colo: request.cf?.colo || "unknown",
+    proxy_used: `${proxyHost}:${proxyPort}`,
+    worker_host: url.hostname,
+    worker_anycast_ip: null,
+    target_url: target,
+    bd_exec_http_status: null,
+    bd_exec_response: null,
+    error: null,
+  };
+
+  try {
+    const workerIp = await resolveIPv4(url.hostname);
+    report.worker_anycast_ip = workerIp;
+
+    const resp = await httpGetViaSocks4({
+      proxyHost,
+      proxyPort,
+      destIp: workerIp,
+      destHost: url.hostname,
+      destPath: `/bd-exec?target=${encodeURIComponent(target)}`,
+    });
+
+    report.bd_exec_http_status = resp.statusLine;
+    report.bd_exec_response = resp.parsedBody;
+  } catch (e) {
+    report.error = e.message;
+  }
+
+  return new Response(JSON.stringify(report, null, 2), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+  });
 }
 
 export default {
-  async fetch(request, env) {
-    const incoming = new URL(request.url);
-    const info = workerInfo(request);
+  async fetch(request) {
+    const url = new URL(request.url);
 
-    // Basic health check
-    if (incoming.pathname === "/health") {
-      return json({
-        status: "online",
-        worker: info,
-        origin: env.ORIGIN_HOST || null,
-        note: "colo identifies Worker execution location, not outbound IP location."
-      });
+    if (url.pathname === "/bd-exec") {
+      return handleBdExec(request, url);
     }
 
-    // Outbound IP and origin connectivity diagnostics
-    if (incoming.pathname === "/diagnostics") {
-      if (!env.ORIGIN_HOST) {
-        return json({
-          error: "ORIGIN_HOST is not configured"
-        }, 500);
-      }
-
-      const [ipResult, originResult] = await Promise.allSettled([
-        checkOutboundIP(),
-        checkOrigin(env.ORIGIN_HOST)
-      ]);
-
-      return json({
-        status: "diagnostics_complete",
-
-        workerExecution: info,
-
-        outboundIP: ipResult.status === "fulfilled"
-          ? {
-              success: true,
-              ...ipResult.value,
-              note: "Location is based on external IP geolocation, not a guaranteed physical colo."
-            }
-          : {
-              success: false,
-              error: String(ipResult.reason)
-            },
-
-        originProbe: originResult.status === "fulfilled"
-          ? {
-              success: true,
-              host: env.ORIGIN_HOST,
-              ...originResult.value
-            }
-          : {
-              success: false,
-              host: env.ORIGIN_HOST,
-              error: String(originResult.reason)
-            },
-
-        limitations: [
-          "Worker code cannot select DAC directly.",
-          "Outbound IP geolocation does not prove BDIX routing.",
-          "The IP lookup destination may use a different route from the media origin."
-        ]
-      });
+    if (url.pathname === "/trigger") {
+      return handleTrigger(request, url);
     }
 
-    // Only GET and HEAD are supported
-    if (!["GET", "HEAD"].includes(request.method)) {
-      return json({
-        error: "Only GET and HEAD are supported"
-      }, 405);
-    }
-
-    if (!env.ORIGIN_HOST) {
-      return json({
-        error: "ORIGIN_HOST is not configured"
-      }, 500);
-    }
-
-    if (!incoming.pathname.startsWith("/download/")) {
-      return json({
-        error: "Use /download/<filename-or-path>",
-        availableEndpoints: [
-          "/health",
-          "/diagnostics",
-          "/download/<filename-or-path>"
-        ]
-      }, 404);
-    }
-
-    const originHost = env.ORIGIN_HOST.toLowerCase();
-
-    let target;
-
-    try {
-      target = new URL(
-        incoming.pathname.slice("/download".length) +
-        incoming.search,
-        `https://${originHost}`
-      );
-    } catch {
-      return json({
-        error: "Invalid download URL"
-      }, 400);
-    }
-
-    if (
-      target.protocol !== "https:" ||
-      !allowedHost(target.hostname, env)
-    ) {
-      return json({
-        error: "Invalid origin hostname"
-      }, 403);
-    }
-
-    const headers = new Headers();
-
-    // Forward range and conditional request headers
-    for (const name of [
-      "range",
-      "if-range",
-      "if-none-match",
-      "if-modified-since"
-    ]) {
-      const value = request.headers.get(name);
-
-      if (value) {
-        headers.set(name, value);
-      }
-    }
-
-    headers.set(
-      "Accept",
-      request.headers.get("Accept") || "*/*"
-    );
-
-    headers.set("Accept-Encoding", "identity");
-    headers.set("User-Agent", "Mozilla/5.0");
-    headers.set("Referer", `https://${originHost}/`);
-
-    const method = request.method;
-    const maxRedirects = 5;
-
-    try {
-      let upstream;
-
-      for (let i = 0; i <= maxRedirects; i++) {
-        if (
-          target.protocol !== "https:" ||
-          !allowedHost(target.hostname, env)
-        ) {
-          return json({
-            error: "Redirect destination is not allowlisted",
-            hostname: target.hostname
-          }, 502);
-        }
-
-        upstream = await fetch(target.toString(), {
-          method,
-          headers,
-          redirect: "manual",
-          signal: request.signal
-        });
-
-        const isRedirect = [
-          301, 302, 303, 307, 308
-        ].includes(upstream.status);
-
-        if (!isRedirect) {
-          break;
-        }
-
-        const location = upstream.headers.get("Location");
-
-        if (!location) {
-          break;
-        }
-
-        if (i === maxRedirects) {
-          await upstream.body?.cancel();
-
-          return json({
-            error: "Too many redirects"
-          }, 502);
-        }
-
-        const next = new URL(location, target);
-
-        await upstream.body?.cancel();
-
-        if (
-          next.protocol !== "https:" ||
-          !allowedHost(next.hostname, env)
-        ) {
-          return json({
-            error: "Origin redirected to an unapproved hostname",
-            hostname: next.hostname,
-            message: "Add the verified media hostname to ALLOWED_HOSTS."
-          }, 502);
-        }
-
-        target = next;
-      }
-
-      const outputHeaders = new Headers();
-
-      const passHeaders = [
-        "content-type",
-        "content-length",
-        "content-range",
-        "accept-ranges",
-        "content-disposition",
-        "last-modified",
-        "etag"
-      ];
-
-      for (const name of passHeaders) {
-        const value = upstream.headers.get(name);
-
-        if (value !== null) {
-          outputHeaders.set(name, value);
-        }
-      }
-
-      outputHeaders.set("cache-control", "no-store");
-
-      outputHeaders.set(
-        "x-worker-colo",
-        info.colo
-      );
-
-      outputHeaders.set(
-        "x-worker-placement",
-        info.placement
-      );
-
-      return new Response(
-        method === "HEAD" ? null : upstream.body,
+    return new Response(
+      JSON.stringify(
         {
-          status: upstream.status,
-          headers: outputHeaders
-        }
-      );
-
-    } catch (error) {
-      return json({
-        error: "Upstream connection failed",
-        detail: String(error),
-        worker: info
-      }, 502);
-    }
-  }
+          usage: {
+            trigger_via_bd_proxy: `${url.origin}/trigger`,
+            custom_target: `${url.origin}/trigger?target=http://media.ctgfun.com`,
+            custom_proxy: `${url.origin}/trigger?proxy=103.149.75.82:1080&target=https://media.ctgfun.com`,
+            direct_bd_exec: `${url.origin}/bd-exec`,
+          },
+        },
+        null,
+        2
+      ),
+      {
+        status: 200,
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+      }
+    );
+  },
 };
