@@ -12,7 +12,7 @@ function json(data, status = 200) {
 }
 
 function allowedHost(host, env) {
-  const hosts = (env.ALLOWED_HOSTS || env.ORIGIN_HOST)
+  const hosts = (env.ALLOWED_HOSTS || env.ORIGIN_HOST || "")
     .split(",")
     .map(x => x.trim().toLowerCase())
     .filter(Boolean);
@@ -33,17 +33,15 @@ export default {
     }
 
     if (!["GET", "HEAD"].includes(request.method)) {
-      return json({ error: "Only GET and HEAD are supported" }, 405);
+      return json({
+        error: "Only GET and HEAD are supported"
+      }, 405);
     }
 
-    if (!env.RELAY_TOKEN) {
-      return json({ error: "Relay token is not configured" }, 500);
-    }
-
-    const authorization = request.headers.get("Authorization");
-
-    if (authorization !== `Bearer ${env.RELAY_TOKEN}`) {
-      return json({ error: "Unauthorized" }, 401);
+    if (!env.ORIGIN_HOST) {
+      return json({
+        error: "ORIGIN_HOST is not configured"
+      }, 500);
     }
 
     if (!incoming.pathname.startsWith("/download/")) {
@@ -61,12 +59,13 @@ export default {
     );
 
     if (!allowedHost(target.hostname, env)) {
-      return json({ error: "Invalid origin hostname" }, 403);
+      return json({
+        error: "Invalid origin hostname"
+      }, 403);
     }
 
     const headers = new Headers();
 
-    // Preserve download and partial-content semantics.
     for (const name of [
       "range",
       "if-range",
@@ -115,7 +114,11 @@ export default {
         if (!location) break;
 
         if (i === maxRedirects) {
-          return json({ error: "Too many redirects" }, 502);
+          await upstream.body?.cancel();
+
+          return json({
+            error: "Too many redirects"
+          }, 502);
         }
 
         const next = new URL(location, target);
@@ -129,7 +132,7 @@ export default {
           return json({
             error: "Origin redirected to an unapproved hostname",
             hostname: next.hostname,
-            message: "Add the verified media hostname to ALLOWED_HOSTS if appropriate."
+            message: "Add the verified media hostname to ALLOWED_HOSTS."
           }, 502);
         }
 
@@ -145,19 +148,22 @@ export default {
         "accept-ranges",
         "content-disposition",
         "last-modified",
-        "etag",
-        "cache-control"
+        "etag"
       ];
 
       for (const name of passHeaders) {
         const value = upstream.headers.get(name);
+
         if (value !== null) {
           outputHeaders.set(name, value);
         }
       }
 
       outputHeaders.set("cache-control", "no-store");
-      outputHeaders.set("x-relay-colo", request.cf?.colo || "unknown");
+      outputHeaders.set(
+        "x-relay-colo",
+        request.cf?.colo || "unknown"
+      );
 
       return new Response(
         method === "HEAD" ? null : upstream.body,
