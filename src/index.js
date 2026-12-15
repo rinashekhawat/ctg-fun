@@ -58,24 +58,34 @@ function parseProxy(raw) {
 }
 
 async function extractParams(request, url) {
-  let targetRaw = url.searchParams.get("url") || url.searchParams.get("target") || "";
-  let proxyRaw = url.searchParams.get("proxy") || "";
+  const out = {
+    url: url.searchParams.get("url") || url.searchParams.get("target") || "",
+    proxy: url.searchParams.get("proxy") || "",
+    dest: url.searchParams.get("dest") || "",
+    start: url.searchParams.get("start"),
+    end: url.searchParams.get("end"),
+    secret: url.searchParams.get("secret") || "",
+  };
 
   if (request.method === "POST") {
     try {
       const body = await request.json();
-      if (!targetRaw && (body?.url || body?.target)) {
-        targetRaw = String(body.url || body.target);
-      }
-      if (!proxyRaw && body?.proxy) {
-        proxyRaw = String(body.proxy);
-      }
+      if (!out.url && (body?.url || body?.target)) out.url = String(body.url || body.target);
+      if (!out.proxy && body?.proxy) out.proxy = String(body.proxy);
+      if (!out.dest && body?.dest) out.dest = String(body.dest);
+      if (out.start == null && body?.start != null) out.start = body.start;
+      if (out.end == null && body?.end != null) out.end = body.end;
+      if (!out.secret && body?.secret) out.secret = String(body.secret);
     } catch {}
   }
 
   return {
-    targetUrl: normalizeTargetUrl(targetRaw),
-    proxyRaw: proxyRaw || DEFAULT_PROXY,
+    targetUrl: normalizeTargetUrl(out.url),
+    destUrl: normalizeTargetUrl(out.dest),
+    proxyRaw: out.proxy || DEFAULT_PROXY,
+    start: out.start != null ? Number(out.start) : null,
+    end: out.end != null ? Number(out.end) : null,
+    secret: out.secret,
   };
 }
 
@@ -121,7 +131,6 @@ async function httpGetViaSocks4({ proxyHost, proxyPort, destIp, destHost, destPa
     const writer = socket.writable.getWriter();
     const reader = socket.readable.getReader();
 
-    // SOCKS4 CONNECT packet: VN=0x04, CD=0x01, PORT=80 (0x00, 0x50), IP=4 bytes, USERID=null (0x00)
     const handshake = new Uint8Array([0x04, 0x01, 0x00, 0x50, ...ipParts, 0x00]);
     await writer.write(handshake);
 
@@ -146,9 +155,7 @@ async function httpGetViaSocks4({ proxyHost, proxyPort, destIp, destHost, destPa
     await writer.write(encoder.encode(rawHttpReq));
 
     const respChunks = [];
-    if (socksBuf.length > 8) {
-      respChunks.push(socksBuf.slice(8));
-    }
+    if (socksBuf.length > 8) respChunks.push(socksBuf.slice(8));
 
     let totalBytes = respChunks.reduce((s, c) => s + c.length, 0);
     while (totalBytes < 512 * 1024) {
@@ -160,9 +167,7 @@ async function httpGetViaSocks4({ proxyHost, proxyPort, destIp, destHost, destPa
 
     const rawText = decoder.decode(concatBytes(respChunks));
     const sepIdx = rawText.indexOf("\r\n\r\n");
-    if (sepIdx === -1) {
-      return { statusLine: "INVALID_HTTP", parsedBody: rawText };
-    }
+    if (sepIdx === -1) return { statusLine: "INVALID_HTTP", parsedBody: rawText };
 
     const headersRaw = rawText.slice(0, sepIdx);
     let body = rawText.slice(sepIdx + 4);
@@ -182,6 +187,154 @@ async function httpGetViaSocks4({ proxyHost, proxyPort, destIp, destHost, destPa
     try {
       socket.close();
     } catch {}
+  }
+}
+
+// 1. File size & Range check from BD colo
+async function handleBdMeta(request, url) {
+  const { targetUrl } = await extractParams(request, url);
+  if (!targetUrl) return jsonResp({ ok: false, error: "Missing 'url'" }, 400);
+
+  try {
+    const t0 = Date.now();
+    const res = await fetch(targetUrl, {
+      method: "GET",
+      headers: {
+        Range: "bytes=0-0",
+        "Accept-Encoding": "identity",
+        "User-Agent": "Mozilla/5.0",
+      },
+      redirect: "follow",
+      signal: AbortSignal.timeout(15000),
+    });
+
+    const contentRange = res.headers.get("content-range") || "";
+    const contentLength = res.headers.get("content-length") || "";
+    const acceptRanges = res.headers.get("accept-ranges") || "";
+    const contentType = res.headers.get("content-type") || "application/octet-stream";
+    const finalUrl = res.url || targetUrl;
+
+    // Close body immediately without downloading
+    try {
+      await res.body?.cancel();
+    } catch {}
+
+    let totalBytes = null;
+    let supportsRange = false;
+
+    const rangeMatch = contentRange.match(/\/(\d+)$/);
+    if (res.status === 206 && rangeMatch) {
+      totalBytes = Number(rangeMatch[1]);
+      supportsRange = true;
+    } else if (contentLength && /^\d+$/.test(contentLength)) {
+      totalBytes = Number(contentLength);
+      supportsRange = acceptRanges.toLowerCase().includes("bytes");
+    }
+
+    return jsonResp({
+      ok: res.ok || res.status === 206,
+      colo: request.cf?.colo || "unknown",
+      status: res.status,
+      total_bytes: totalBytes,
+      supports_range: supportsRange,
+      content_type: contentType,
+      final_url: finalUrl,
+      time_ms: Date.now() - t0,
+    });
+  } catch (e) {
+    return jsonResp(
+      { ok: false, colo: request.cf?.colo || "unknown", error: e.message },
+      502
+    );
+  }
+}
+
+// 2. Stream a byte-range chunk directly from source -> Colab Tunnel (zero RAM buffering)
+async function handleBdPush(request, url) {
+  const { targetUrl, destUrl, start, end, secret } = await extractParams(request, url);
+  if (!targetUrl || !destUrl) {
+    return jsonResp({ ok: false, error: "Missing 'url' or 'dest'" }, 400);
+  }
+  if (start == null || end == null || Number.isNaN(start) || Number.isNaN(end) || end < start) {
+    return jsonResp({ ok: false, error: "Invalid 'start' / 'end' byte range" }, 400);
+  }
+
+  const colo = request.cf?.colo || "unknown";
+  const t0 = Date.now();
+
+  try {
+    const upstream = await fetch(targetUrl, {
+      method: "GET",
+      headers: {
+        Range: `bytes=${start}-${end}`,
+        "Accept-Encoding": "identity",
+        "User-Agent": "Mozilla/5.0",
+      },
+      redirect: "follow",
+      signal: AbortSignal.timeout(120000),
+    });
+
+    if (!upstream.ok && upstream.status !== 206) {
+      try {
+        await upstream.body?.cancel();
+      } catch {}
+      return jsonResp(
+        { ok: false, colo, error: `Upstream HTTP ${upstream.status}` },
+        502
+      );
+    }
+
+    if (upstream.status === 200 && start > 0) {
+      try {
+        await upstream.body?.cancel();
+      } catch {}
+      return jsonResp(
+        { ok: false, colo, error: "Upstream ignored Range header (returned 200)" },
+        502
+      );
+    }
+
+    const expectedLen = end - start + 1;
+    const upstreamLen = upstream.headers.get("content-length") || String(expectedLen);
+
+    const pushHeaders = new Headers({
+      "Content-Type": "application/octet-stream",
+      "Content-Length": upstreamLen,
+      "X-Upload-Secret": secret || "",
+      "X-Chunk-Start": String(start),
+      "X-Chunk-End": String(end),
+      "X-Expected-Bytes": upstreamLen,
+    });
+
+    const destRes = await fetch(destUrl, {
+      method: "POST",
+      headers: pushHeaders,
+      body: upstream.body,
+      signal: AbortSignal.timeout(120000),
+    });
+
+    let destBody = null;
+    const rawDest = await destRes.text();
+    try {
+      destBody = JSON.parse(rawDest);
+    } catch {
+      destBody = rawDest.slice(0, 300);
+    }
+
+    return jsonResp(
+      {
+        ok: destRes.ok,
+        colo,
+        upstream_status: upstream.status,
+        bytes_sent: Number(upstreamLen),
+        dest_status: destRes.status,
+        dest_body: destBody,
+        time_ms: Date.now() - t0,
+      },
+      destRes.ok ? 200 : 502
+    );
+  } catch (e) {
+    return jsonResp({ ok: false, colo, error: e.message, time_ms: Date.now() - t0 }, 502);
   }
 }
 
@@ -285,21 +438,13 @@ export default {
   async fetch(request) {
     const url = new URL(request.url);
 
-    if (url.pathname === "/bd-exec") {
-      return handleBdExec(request, url);
-    }
-
-    if (url.pathname === "/trigger") {
-      return handleTrigger(request, url);
-    }
+    if (url.pathname === "/bd-meta") return handleBdMeta(request, url);
+    if (url.pathname === "/bd-push") return handleBdPush(request, url);
+    if (url.pathname === "/bd-exec") return handleBdExec(request, url);
+    if (url.pathname === "/trigger") return handleTrigger(request, url);
 
     return jsonResp({
-      usage: {
-        get_trigger: `${url.origin}/trigger?url=https://example.com`,
-        get_trigger_custom_proxy: `${url.origin}/trigger?url=https://example.com&proxy=103.149.75.82:1080`,
-        post_trigger: `POST ${url.origin}/trigger  body: {"url":"https://example.com","proxy":"103.149.75.82:1080"}`,
-        direct_bd_exec: `${url.origin}/bd-exec?url=https://example.com`,
-      },
+      endpoints: ["/bd-meta", "/bd-push", "/bd-exec", "/trigger"],
     });
   },
 };
