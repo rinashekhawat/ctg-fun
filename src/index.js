@@ -62,6 +62,10 @@ async function extractParams(request, url) {
     url: url.searchParams.get("url") || url.searchParams.get("target") || "",
     proxy: url.searchParams.get("proxy") || "",
     dest: url.searchParams.get("dest") || "",
+    uploadUrl: url.searchParams.get("upload_url") || "",
+    token: url.searchParams.get("token") || "",
+    totalBytes: url.searchParams.get("total_bytes"),
+    contentType: url.searchParams.get("content_type") || "",
     tcpHost: url.searchParams.get("tcp_host") || "",
     tcpPort: url.searchParams.get("tcp_port") || "",
     streamId: url.searchParams.get("stream_id") || "1",
@@ -80,6 +84,10 @@ async function extractParams(request, url) {
       if (!out.url && (body?.url || body?.target)) out.url = String(body.url || body.target);
       if (!out.proxy && body?.proxy) out.proxy = String(body.proxy);
       if (!out.dest && body?.dest) out.dest = String(body.dest);
+      if (!out.uploadUrl && body?.upload_url) out.uploadUrl = String(body.upload_url);
+      if (!out.token && body?.token) out.token = String(body.token);
+      if (out.totalBytes == null && body?.total_bytes != null) out.totalBytes = body.total_bytes;
+      if (!out.contentType && body?.content_type) out.contentType = String(body.content_type);
       if (!out.tcpHost && body?.tcp_host) out.tcpHost = String(body.tcp_host);
       if (!out.tcpPort && body?.tcp_port != null) out.tcpPort = String(body.tcp_port);
       if (body?.stream_id != null) out.streamId = String(body.stream_id);
@@ -96,6 +104,10 @@ async function extractParams(request, url) {
   return {
     targetUrl: normalizeTargetUrl(out.url),
     destUrl: normalizeTargetUrl(out.dest),
+    uploadUrl: normalizeTargetUrl(out.uploadUrl),
+    token: String(out.token || "").trim(),
+    totalBytes: out.totalBytes != null && out.totalBytes !== "" ? Number(out.totalBytes) : null,
+    contentType: String(out.contentType || "application/octet-stream").trim(),
     proxyRaw: out.proxy || DEFAULT_PROXY,
     tcpHost: String(out.tcpHost || "").trim(),
     tcpPort: out.tcpPort !== "" ? Number(out.tcpPort) : null,
@@ -211,7 +223,189 @@ async function httpGetViaSocks4({ proxyHost, proxyPort, destIp, destHost, destPa
   }
 }
 
-// 0. Pure Null-Sink Speed Benchmark (Upstream -> Worker DAC only, save & forget)
+function createExactLengthStream(upstreamBody, expectedLen) {
+  const fls = new FixedLengthStream(expectedLen);
+  const pumpPromise = (async () => {
+    const reader = upstreamBody.getReader();
+    const writer = fls.writable.getWriter();
+    let remaining = expectedLen;
+    try {
+      while (remaining > 0) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error(`Upstream ended early (${remaining} bytes short)`);
+        const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+        await writer.write(slice);
+        remaining -= slice.byteLength;
+      }
+      await writer.close();
+      try {
+        await reader.cancel();
+      } catch {}
+    } catch (e) {
+      try {
+        await writer.abort(e);
+      } catch {}
+      try {
+        await reader.cancel();
+      } catch {}
+      throw e;
+    }
+  })();
+  return { readable: fls.readable, pumpPromise };
+}
+
+async function handleBdGdriveChunk(request, url) {
+  const { targetUrl, uploadUrl, token, start, end, totalBytes, contentType } =
+    await extractParams(request, url);
+
+  if (!targetUrl || !uploadUrl) {
+    return jsonResp({ ok: false, error: "Missing 'url' or 'upload_url'" }, 400);
+  }
+  if (
+    start == null ||
+    end == null ||
+    totalBytes == null ||
+    Number.isNaN(start) ||
+    Number.isNaN(end) ||
+    Number.isNaN(totalBytes) ||
+    end < start ||
+    end >= totalBytes
+  ) {
+    return jsonResp({ ok: false, error: "Invalid 'start', 'end', or 'total_bytes'" }, 400);
+  }
+
+  const colo = request.cf?.colo || "unknown";
+  const expectedLen = end - start + 1;
+  const t0 = Date.now();
+  let upstream = null;
+
+  try {
+    upstream = await fetch(targetUrl, {
+      method: "GET",
+      headers: {
+        Range: `bytes=${start}-${end}`,
+        "Accept-Encoding": "identity",
+        "Cache-Control": "no-cache",
+        "User-Agent": "Mozilla/5.0",
+      },
+      cf: { cacheTtl: -1, cacheEverything: false },
+      redirect: "follow",
+      signal: AbortSignal.timeout(120000),
+    });
+
+    if (!upstream.ok && upstream.status !== 206) {
+      try {
+        await upstream.body?.cancel();
+      } catch {}
+      return jsonResp({ ok: false, colo, error: `Upstream HTTP ${upstream.status}` }, 502);
+    }
+
+    if (upstream.status === 200 && start > 0) {
+      try {
+        await upstream.body?.cancel();
+      } catch {}
+      return jsonResp(
+        { ok: false, colo, error: "Upstream ignored Range header (returned 200)" },
+        502
+      );
+    }
+
+    const upLenHeader = Number(upstream.headers.get("content-length") || "0");
+    let bodyToSend = upstream.body;
+    let pumpPromise = null;
+
+    if (!(upstream.status === 206 && upLenHeader === expectedLen)) {
+      const exact = createExactLengthStream(upstream.body, expectedLen);
+      bodyToSend = exact.readable;
+      pumpPromise = exact.pumpPromise;
+    }
+
+    const putHeaders = new Headers({
+      "Content-Type": contentType || "application/octet-stream",
+      "Content-Length": String(expectedLen),
+      "Content-Range": `bytes ${start}-${end}/${totalBytes}`,
+    });
+    if (token) {
+      putHeaders.set("Authorization", `Bearer ${token}`);
+    }
+
+    const fetchPromise = fetch(uploadUrl, {
+      method: "PUT",
+      headers: putHeaders,
+      body: bodyToSend,
+      redirect: "manual",
+      signal: AbortSignal.timeout(120000),
+    });
+
+    const destRes = pumpPromise
+      ? (await Promise.all([fetchPromise, pumpPromise]))[0]
+      : await fetchPromise;
+
+    const elapsedMs = Math.max(Date.now() - t0, 1);
+    const speedMbS = Number(((expectedLen / (1024 * 1024)) / (elapsedMs / 1000)).toFixed(2));
+    const gdriveRange = destRes.headers.get("range") || null;
+    const rawBody = await destRes.text();
+
+    let parsedBody = null;
+    if (rawBody) {
+      try {
+        parsedBody = JSON.parse(rawBody);
+      } catch {
+        parsedBody = rawBody.slice(0, 400);
+      }
+    }
+
+    if (destRes.status === 308) {
+      return jsonResp({
+        ok: true,
+        done: false,
+        colo,
+        upstream_status: upstream.status,
+        gdrive_status: 308,
+        gdrive_range: gdriveRange,
+        bytes_sent: expectedLen,
+        time_ms: elapsedMs,
+        speed_mb_s: speedMbS,
+      });
+    }
+
+    if (destRes.status === 200 || destRes.status === 201) {
+      return jsonResp({
+        ok: true,
+        done: true,
+        colo,
+        upstream_status: upstream.status,
+        gdrive_status: destRes.status,
+        bytes_sent: expectedLen,
+        time_ms: elapsedMs,
+        speed_mb_s: speedMbS,
+        file: parsedBody,
+      });
+    }
+
+    return jsonResp(
+      {
+        ok: false,
+        colo,
+        upstream_status: upstream.status,
+        gdrive_status: destRes.status,
+        gdrive_range: gdriveRange,
+        error: parsedBody || `Google Drive HTTP ${destRes.status}`,
+        time_ms: elapsedMs,
+      },
+      502
+    );
+  } catch (e) {
+    try {
+      await upstream?.body?.cancel();
+    } catch {}
+    return jsonResp(
+      { ok: false, colo, error: e.message, time_ms: Date.now() - t0 },
+      502
+    );
+  }
+}
+
 async function handleBdSpeed(request, url) {
   const { targetUrl, mb, streams, checkpointMb, start } = await extractParams(request, url);
   if (!targetUrl) return jsonResp({ ok: false, error: "Missing 'url'" }, 400);
@@ -267,8 +461,10 @@ async function handleBdSpeed(request, url) {
         headers: {
           Range: `bytes=${sStart}-${sEnd}`,
           "Accept-Encoding": "identity",
+          "Cache-Control": "no-cache",
           "User-Agent": "Mozilla/5.0",
         },
+        cf: { cacheTtl: -1, cacheEverything: false },
         redirect: "follow",
         signal: AbortSignal.timeout(90000),
       });
@@ -294,7 +490,6 @@ async function handleBdSpeed(request, url) {
         const { value, done } = await reader.read();
         if (done) break;
 
-        // Read, count, and immediately drop reference (zero RAM)
         const take = Math.min(value.byteLength, perStreamBytes - streamBytes);
         streamBytes += take;
         totalBytesRead += take;
@@ -356,7 +551,6 @@ async function handleBdSpeed(request, url) {
   });
 }
 
-// 1. File size & Range check from BD colo
 async function handleBdMeta(request, url) {
   const { targetUrl } = await extractParams(request, url);
   if (!targetUrl) return jsonResp({ ok: false, error: "Missing 'url'" }, 400);
@@ -368,8 +562,10 @@ async function handleBdMeta(request, url) {
       headers: {
         Range: "bytes=0-0",
         "Accept-Encoding": "identity",
+        "Cache-Control": "no-cache",
         "User-Agent": "Mozilla/5.0",
       },
+      cf: { cacheTtl: -1, cacheEverything: false },
       redirect: "follow",
       signal: AbortSignal.timeout(15000),
     });
@@ -414,7 +610,6 @@ async function handleBdMeta(request, url) {
   }
 }
 
-// 2. Raw TCP Stream Push via Pinggy (No 100 MB limit + automatic TCP backpressure)
 async function handleBdTcpPush(request, url) {
   const { targetUrl, tcpHost, tcpPort, streamId, connId, start, end, secret } =
     await extractParams(request, url);
@@ -434,6 +629,7 @@ async function handleBdTcpPush(request, url) {
   try {
     const reqHeaders = {
       "Accept-Encoding": "identity",
+      "Cache-Control": "no-cache",
       "User-Agent": "Mozilla/5.0",
     };
 
@@ -446,6 +642,7 @@ async function handleBdTcpPush(request, url) {
     upstream = await fetch(targetUrl, {
       method: "GET",
       headers: reqHeaders,
+      cf: { cacheTtl: -1, cacheEverything: false },
       redirect: "follow",
     });
 
@@ -508,7 +705,6 @@ async function handleBdTcpPush(request, url) {
   }
 }
 
-// 3. Legacy HTTP chunked push (kept for compatibility)
 async function handleBdPush(request, url) {
   const { targetUrl, destUrl, start, end, secret } = await extractParams(request, url);
   if (!targetUrl || !destUrl) {
@@ -527,8 +723,10 @@ async function handleBdPush(request, url) {
       headers: {
         Range: `bytes=${start}-${end}`,
         "Accept-Encoding": "identity",
+        "Cache-Control": "no-cache",
         "User-Agent": "Mozilla/5.0",
       },
+      cf: { cacheTtl: -1, cacheEverything: false },
       redirect: "follow",
       signal: AbortSignal.timeout(120000),
     });
@@ -697,6 +895,7 @@ export default {
   async fetch(request) {
     const url = new URL(request.url);
 
+    if (url.pathname === "/bd-gdrive-chunk") return handleBdGdriveChunk(request, url);
     if (url.pathname === "/bd-speed") return handleBdSpeed(request, url);
     if (url.pathname === "/bd-meta") return handleBdMeta(request, url);
     if (url.pathname === "/bd-tcp-push") return handleBdTcpPush(request, url);
@@ -705,7 +904,15 @@ export default {
     if (url.pathname === "/trigger") return handleTrigger(request, url);
 
     return jsonResp({
-      endpoints: ["/bd-speed", "/bd-meta", "/bd-tcp-push", "/bd-push", "/bd-exec", "/trigger"],
+      endpoints: [
+        "/bd-gdrive-chunk",
+        "/bd-speed",
+        "/bd-meta",
+        "/bd-tcp-push",
+        "/bd-push",
+        "/bd-exec",
+        "/trigger",
+      ],
     });
   },
 };
