@@ -223,35 +223,36 @@ async function httpGetViaSocks4({ proxyHost, proxyPort, destIp, destHost, destPa
   }
 }
 
-function createExactLengthStream(upstreamBody, expectedLen) {
-  const fls = new FixedLengthStream(expectedLen);
-  const pumpPromise = (async () => {
-    const reader = upstreamBody.getReader();
-    const writer = fls.writable.getWriter();
-    let remaining = expectedLen;
-    try {
-      while (remaining > 0) {
-        const { value, done } = await reader.read();
-        if (done) throw new Error(`Upstream ended early (${remaining} bytes short)`);
-        const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
-        await writer.write(slice);
-        remaining -= slice.byteLength;
-      }
-      await writer.close();
-      try {
-        await reader.cancel();
-      } catch {}
-    } catch (e) {
-      try {
-        await writer.abort(e);
-      } catch {}
-      try {
-        await reader.cancel();
-      } catch {}
-      throw e;
+async function readExactChunk(upstream, expectedLen) {
+  const upLenHeader = Number(upstream.headers.get("content-length") || "0");
+
+  if (upstream.status === 206 && upLenHeader === expectedLen) {
+    const buf = await upstream.arrayBuffer();
+    if (buf.byteLength !== expectedLen) {
+      throw new Error(`Short read: got ${buf.byteLength}, expected ${expectedLen}`);
     }
-  })();
-  return { readable: fls.readable, pumpPromise };
+    return buf;
+  }
+
+  const out = new Uint8Array(expectedLen);
+  const reader = upstream.body.getReader();
+  let offset = 0;
+
+  try {
+    while (offset < expectedLen) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error(`Upstream ended early at ${offset}/${expectedLen} bytes`);
+      const take = Math.min(value.byteLength, expectedLen - offset);
+      out.set(take === value.byteLength ? value : value.subarray(0, take), offset);
+      offset += take;
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {}
+  }
+
+  return out;
 }
 
 async function handleBdGdriveChunk(request, url) {
@@ -276,7 +277,16 @@ async function handleBdGdriveChunk(request, url) {
 
   const colo = request.cf?.colo || "unknown";
   const expectedLen = end - start + 1;
+  if (expectedLen > 64 * 1024 * 1024) {
+    return jsonResp(
+      { ok: false, colo, error: "Chunk size must be 64 MB or less for buffered Drive PUT" },
+      400
+    );
+  }
+
   const t0 = Date.now();
+  let stage = "upstream_fetch";
+  let upstreamStatus = null;
   let upstream = null;
 
   try {
@@ -290,14 +300,19 @@ async function handleBdGdriveChunk(request, url) {
       },
       cf: { cacheTtl: -1, cacheEverything: false },
       redirect: "follow",
-      signal: AbortSignal.timeout(120000),
+      signal: AbortSignal.timeout(60000),
     });
+
+    upstreamStatus = upstream.status;
 
     if (!upstream.ok && upstream.status !== 206) {
       try {
         await upstream.body?.cancel();
       } catch {}
-      return jsonResp({ ok: false, colo, error: `Upstream HTTP ${upstream.status}` }, 502);
+      return jsonResp(
+        { ok: false, colo, stage, upstream_status: upstreamStatus, error: `Upstream HTTP ${upstream.status}` },
+        502
+      );
     }
 
     if (upstream.status === 200 && start > 0) {
@@ -305,21 +320,17 @@ async function handleBdGdriveChunk(request, url) {
         await upstream.body?.cancel();
       } catch {}
       return jsonResp(
-        { ok: false, colo, error: "Upstream ignored Range header (returned 200)" },
+        { ok: false, colo, stage, upstream_status: 200, error: "Upstream ignored Range header (returned 200)" },
         502
       );
     }
 
-    const upLenHeader = Number(upstream.headers.get("content-length") || "0");
-    let bodyToSend = upstream.body;
-    let pumpPromise = null;
+    stage = "upstream_read";
+    const chunkBuf = await readExactChunk(upstream, expectedLen);
+    const dlMs = Math.max(Date.now() - t0, 1);
 
-    if (!(upstream.status === 206 && upLenHeader === expectedLen)) {
-      const exact = createExactLengthStream(upstream.body, expectedLen);
-      bodyToSend = exact.readable;
-      pumpPromise = exact.pumpPromise;
-    }
-
+    stage = "gdrive_put";
+    const tUl = Date.now();
     const putHeaders = new Headers({
       "Content-Type": contentType || "application/octet-stream",
       "Content-Length": String(expectedLen),
@@ -329,20 +340,18 @@ async function handleBdGdriveChunk(request, url) {
       putHeaders.set("Authorization", `Bearer ${token}`);
     }
 
-    const fetchPromise = fetch(uploadUrl, {
+    const destRes = await fetch(uploadUrl, {
       method: "PUT",
       headers: putHeaders,
-      body: bodyToSend,
+      body: chunkBuf,
       redirect: "manual",
-      signal: AbortSignal.timeout(120000),
+      signal: AbortSignal.timeout(90000),
     });
 
-    const destRes = pumpPromise
-      ? (await Promise.all([fetchPromise, pumpPromise]))[0]
-      : await fetchPromise;
+    const ulMs = Math.max(Date.now() - tUl, 1);
+    const totalMs = Math.max(Date.now() - t0, 1);
+    const mb = expectedLen / (1024 * 1024);
 
-    const elapsedMs = Math.max(Date.now() - t0, 1);
-    const speedMbS = Number(((expectedLen / (1024 * 1024)) / (elapsedMs / 1000)).toFixed(2));
     const gdriveRange = destRes.headers.get("range") || null;
     const rawBody = await destRes.text();
 
@@ -355,44 +364,29 @@ async function handleBdGdriveChunk(request, url) {
       }
     }
 
+    const metrics = {
+      colo,
+      upstream_status: upstreamStatus,
+      gdrive_status: destRes.status,
+      bytes_sent: expectedLen,
+      dl_ms: dlMs,
+      ul_ms: ulMs,
+      time_ms: totalMs,
+      dl_mb_s: Number((mb / (dlMs / 1000)).toFixed(2)),
+      ul_mb_s: Number((mb / (ulMs / 1000)).toFixed(2)),
+      speed_mb_s: Number((mb / (totalMs / 1000)).toFixed(2)),
+    };
+
     if (destRes.status === 308) {
-      return jsonResp({
-        ok: true,
-        done: false,
-        colo,
-        upstream_status: upstream.status,
-        gdrive_status: 308,
-        gdrive_range: gdriveRange,
-        bytes_sent: expectedLen,
-        time_ms: elapsedMs,
-        speed_mb_s: speedMbS,
-      });
+      return jsonResp({ ok: true, done: false, gdrive_range: gdriveRange, ...metrics });
     }
 
     if (destRes.status === 200 || destRes.status === 201) {
-      return jsonResp({
-        ok: true,
-        done: true,
-        colo,
-        upstream_status: upstream.status,
-        gdrive_status: destRes.status,
-        bytes_sent: expectedLen,
-        time_ms: elapsedMs,
-        speed_mb_s: speedMbS,
-        file: parsedBody,
-      });
+      return jsonResp({ ok: true, done: true, file: parsedBody, ...metrics });
     }
 
     return jsonResp(
-      {
-        ok: false,
-        colo,
-        upstream_status: upstream.status,
-        gdrive_status: destRes.status,
-        gdrive_range: gdriveRange,
-        error: parsedBody || `Google Drive HTTP ${destRes.status}`,
-        time_ms: elapsedMs,
-      },
+      { ok: false, stage, gdrive_range: gdriveRange, error: parsedBody || `Google Drive HTTP ${destRes.status}`, ...metrics },
       502
     );
   } catch (e) {
@@ -400,7 +394,14 @@ async function handleBdGdriveChunk(request, url) {
       await upstream?.body?.cancel();
     } catch {}
     return jsonResp(
-      { ok: false, colo, error: e.message, time_ms: Date.now() - t0 },
+      {
+        ok: false,
+        colo,
+        stage,
+        upstream_status: upstreamStatus,
+        error: e.message,
+        time_ms: Date.now() - t0,
+      },
       502
     );
   }
