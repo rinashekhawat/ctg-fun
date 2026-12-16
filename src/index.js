@@ -65,6 +65,13 @@ async function extractParams(request, url) {
     uploadUrl: url.searchParams.get("upload_url") || "",
     token: url.searchParams.get("token") || "",
     totalBytes: url.searchParams.get("total_bytes"),
+    sourceStart: url.searchParams.get("source_start"),
+    driveStart: url.searchParams.get("drive_start"),
+    driveTotal: url.searchParams.get("drive_total"),
+    chunkMb: url.searchParams.get("chunk_mb"),
+    maxChunks: url.searchParams.get("max_chunks"),
+    maxMs: url.searchParams.get("max_ms"),
+    pipeline: url.searchParams.get("pipeline"),
     contentType: url.searchParams.get("content_type") || "",
     tcpHost: url.searchParams.get("tcp_host") || "",
     tcpPort: url.searchParams.get("tcp_port") || "",
@@ -87,6 +94,13 @@ async function extractParams(request, url) {
       if (!out.uploadUrl && body?.upload_url) out.uploadUrl = String(body.upload_url);
       if (!out.token && body?.token) out.token = String(body.token);
       if (out.totalBytes == null && body?.total_bytes != null) out.totalBytes = body.total_bytes;
+      if (out.sourceStart == null && body?.source_start != null) out.sourceStart = body.source_start;
+      if (out.driveStart == null && body?.drive_start != null) out.driveStart = body.drive_start;
+      if (out.driveTotal == null && body?.drive_total != null) out.driveTotal = body.drive_total;
+      if (out.chunkMb == null && body?.chunk_mb != null) out.chunkMb = body.chunk_mb;
+      if (out.maxChunks == null && body?.max_chunks != null) out.maxChunks = body.max_chunks;
+      if (out.maxMs == null && body?.max_ms != null) out.maxMs = body.max_ms;
+      if (out.pipeline == null && body?.pipeline != null) out.pipeline = body.pipeline;
       if (!out.contentType && body?.content_type) out.contentType = String(body.content_type);
       if (!out.tcpHost && body?.tcp_host) out.tcpHost = String(body.tcp_host);
       if (!out.tcpPort && body?.tcp_port != null) out.tcpPort = String(body.tcp_port);
@@ -107,6 +121,13 @@ async function extractParams(request, url) {
     uploadUrl: normalizeTargetUrl(out.uploadUrl),
     token: String(out.token || "").trim(),
     totalBytes: out.totalBytes != null && out.totalBytes !== "" ? Number(out.totalBytes) : null,
+    sourceStart: out.sourceStart != null && out.sourceStart !== "" ? Number(out.sourceStart) : null,
+    driveStart: out.driveStart != null && out.driveStart !== "" ? Number(out.driveStart) : null,
+    driveTotal: out.driveTotal != null && out.driveTotal !== "" ? Number(out.driveTotal) : null,
+    chunkMb: out.chunkMb != null && out.chunkMb !== "" ? Number(out.chunkMb) : null,
+    maxChunks: out.maxChunks != null && out.maxChunks !== "" ? Number(out.maxChunks) : null,
+    maxMs: out.maxMs != null && out.maxMs !== "" ? Number(out.maxMs) : null,
+    pipeline: out.pipeline === false || out.pipeline === "false" || out.pipeline === "0" ? false : true,
     contentType: String(out.contentType || "application/octet-stream").trim(),
     proxyRaw: out.proxy || DEFAULT_PROXY,
     tcpHost: String(out.tcpHost || "").trim(),
@@ -253,6 +274,252 @@ async function readExactChunk(upstream, expectedLen) {
   }
 
   return out;
+}
+
+async function fetchSourceRange(targetUrl, srcStart, srcEnd) {
+  const expectedLen = srcEnd - srcStart + 1;
+  const t0 = Date.now();
+
+  const upstream = await fetch(targetUrl, {
+    method: "GET",
+    headers: {
+      Range: `bytes=${srcStart}-${srcEnd}`,
+      "Accept-Encoding": "identity",
+      "Cache-Control": "no-cache",
+      "User-Agent": "Mozilla/5.0",
+    },
+    cf: { cacheTtl: -1, cacheEverything: false },
+    redirect: "follow",
+    signal: AbortSignal.timeout(45000),
+  });
+
+  if (!upstream.ok && upstream.status !== 206) {
+    try {
+      await upstream.body?.cancel();
+    } catch {}
+    throw new Error(`Upstream HTTP ${upstream.status}`);
+  }
+
+  if (upstream.status === 200 && srcStart > 0) {
+    try {
+      await upstream.body?.cancel();
+    } catch {}
+    throw new Error("Upstream ignored Range header (returned 200)");
+  }
+
+  const buf = await readExactChunk(upstream, expectedLen);
+  return {
+    buf,
+    dlMs: Math.max(Date.now() - t0, 1),
+    status: upstream.status,
+  };
+}
+
+async function handleBdGdriveBatch(request, url) {
+  const p = await extractParams(request, url);
+  const { targetUrl, uploadUrl, token, contentType, pipeline } = p;
+
+  const driveTotal = p.driveTotal ?? p.totalBytes;
+  const driveStart = p.driveStart ?? p.start ?? 0;
+  const sourceStart = p.sourceStart ?? p.start ?? driveStart;
+
+  if (!targetUrl || !uploadUrl) {
+    return jsonResp({ ok: false, error: "Missing 'url' or 'upload_url'" }, 400);
+  }
+  if (
+    driveTotal == null ||
+    Number.isNaN(driveTotal) ||
+    driveTotal <= 0 ||
+    Number.isNaN(driveStart) ||
+    Number.isNaN(sourceStart) ||
+    driveStart < 0 ||
+    sourceStart < 0 ||
+    driveStart >= driveTotal
+  ) {
+    return jsonResp({ ok: false, error: "Invalid offsets or 'drive_total'" }, 400);
+  }
+
+  const colo = request.cf?.colo || "unknown";
+  const chunkMb = Math.min(Math.max(Math.floor(p.chunkMb || 32), 1), 64);
+  const chunkBytes = chunkMb * 1024 * 1024;
+  const maxChunks = Math.min(Math.max(Math.floor(p.maxChunks || 12), 1), 16);
+  const maxMs = Math.min(Math.max(Math.floor(p.maxMs || 26000), 5000), 75000);
+  const canPipeline = pipeline && chunkBytes <= 40 * 1024 * 1024;
+
+  const tBatchStart = Date.now();
+  let curDrive = driveStart;
+  let curSource = sourceStart;
+  let chunksDone = 0;
+  let bytesUploaded = 0;
+  let totalDlMs = 0;
+  let totalUlMs = 0;
+  let done = false;
+  let finalFile = null;
+  let stopReason = "budget_reached";
+  let partialError = null;
+  let stage = "upstream_fetch";
+
+  let prefetched = null;
+
+  const drainPrefetch = async () => {
+    if (!prefetched) return;
+    try {
+      await prefetched;
+    } catch {}
+    prefetched = null;
+  };
+
+  try {
+    while (curDrive < driveTotal && chunksDone < maxChunks) {
+      if (chunksDone > 0 && Date.now() - tBatchStart >= maxMs) {
+        stopReason = "time_budget";
+        break;
+      }
+
+      const len = Math.min(chunkBytes, driveTotal - curDrive);
+      const drvStart = curDrive;
+      const drvEnd = curDrive + len - 1;
+      const srcStart = curSource;
+      const srcEnd = curSource + len - 1;
+
+      stage = "upstream_read";
+      let fetched;
+      if (prefetched) {
+        fetched = await prefetched;
+        prefetched = null;
+        if (fetched && fetched.__err) throw fetched.__err;
+      } else {
+        fetched = await fetchSourceRange(targetUrl, srcStart, srcEnd);
+      }
+
+      let chunkBuf = fetched.buf;
+      totalDlMs += fetched.dlMs;
+
+      const nextDrivePlan = drvEnd + 1;
+      const nextSourcePlan = srcEnd + 1;
+      const shouldPrefetch =
+        canPipeline &&
+        nextDrivePlan < driveTotal &&
+        chunksDone + 1 < maxChunks &&
+        Date.now() - tBatchStart < maxMs - 2500;
+
+      if (shouldPrefetch) {
+        const nextLen = Math.min(chunkBytes, driveTotal - nextDrivePlan);
+        prefetched = fetchSourceRange(
+          targetUrl,
+          nextSourcePlan,
+          nextSourcePlan + nextLen - 1
+        ).catch((err) => ({ __err: err }));
+      }
+
+      stage = "gdrive_put";
+      const tUl = Date.now();
+      const putHeaders = new Headers({
+        "Content-Type": contentType || "application/octet-stream",
+        "Content-Length": String(len),
+        "Content-Range": `bytes ${drvStart}-${drvEnd}/${driveTotal}`,
+      });
+      if (token) {
+        putHeaders.set("Authorization", `Bearer ${token}`);
+      }
+
+      const destRes = await fetch(uploadUrl, {
+        method: "PUT",
+        headers: putHeaders,
+        body: chunkBuf,
+        redirect: "manual",
+        signal: AbortSignal.timeout(75000),
+      });
+
+      chunkBuf = null;
+      totalUlMs += Math.max(Date.now() - tUl, 1);
+
+      const gdriveRange = destRes.headers.get("range") || null;
+      const rawBody = await destRes.text();
+      let parsedBody = null;
+      if (rawBody) {
+        try {
+          parsedBody = JSON.parse(rawBody);
+        } catch {
+          parsedBody = rawBody.slice(0, 400);
+        }
+      }
+
+      if (destRes.status === 200 || destRes.status === 201) {
+        curDrive = driveTotal;
+        curSource = sourceStart + (driveTotal - driveStart);
+        bytesUploaded += len;
+        chunksDone += 1;
+        done = true;
+        finalFile = parsedBody;
+        stopReason = "completed";
+        break;
+      }
+
+      if (destRes.status === 308) {
+        let acceptedEnd = drvEnd;
+        if (gdriveRange) {
+          const m = gdriveRange.match(/bytes=0-(\d+)/);
+          if (m) acceptedEnd = Number(m[1]);
+        }
+
+        const advanced = Math.max(0, acceptedEnd + 1 - curDrive);
+        curDrive = acceptedEnd + 1;
+        curSource += advanced;
+        bytesUploaded += advanced;
+        chunksDone += 1;
+
+        if (curDrive !== nextDrivePlan) {
+          stopReason = "range_resync";
+          break;
+        }
+        continue;
+      }
+
+      throw new Error(
+        typeof parsedBody === "string"
+          ? `Google Drive HTTP ${destRes.status}: ${parsedBody}`
+          : `Google Drive HTTP ${destRes.status}: ${JSON.stringify(parsedBody)}`
+      );
+    }
+
+    if (!done && chunksDone >= maxChunks) {
+      stopReason = "chunk_limit";
+    }
+  } catch (e) {
+    partialError = `[${stage}] ${e.message}`;
+    stopReason = "error";
+  } finally {
+    await drainPrefetch();
+  }
+
+  const totalMs = Math.max(Date.now() - tBatchStart, 1);
+  const mbUploaded = bytesUploaded / (1024 * 1024);
+
+  const respPayload = {
+    ok: chunksDone > 0 || done,
+    done,
+    colo,
+    pipelined: canPipeline,
+    chunks_done: chunksDone,
+    bytes_uploaded: bytesUploaded,
+    next_drive_offset: curDrive,
+    next_source_offset: curSource,
+    stop_reason: stopReason,
+    partial_error: partialError,
+    dl_ms: totalDlMs,
+    ul_ms: totalUlMs,
+    time_ms: totalMs,
+    dl_mb_s: totalDlMs > 0 ? Number((mbUploaded / (totalDlMs / 1000)).toFixed(2)) : 0,
+    ul_mb_s: totalUlMs > 0 ? Number((mbUploaded / (totalUlMs / 1000)).toFixed(2)) : 0,
+    speed_mb_s: Number((mbUploaded / (totalMs / 1000)).toFixed(2)),
+    file: finalFile,
+  };
+
+  if (!respPayload.ok) {
+    return jsonResp({ ...respPayload, error: partialError || "Batch failed" }, 502);
+  }
+  return jsonResp(respPayload, 200);
 }
 
 async function handleBdGdriveChunk(request, url) {
@@ -896,6 +1163,7 @@ export default {
   async fetch(request) {
     const url = new URL(request.url);
 
+    if (url.pathname === "/bd-gdrive-batch") return handleBdGdriveBatch(request, url);
     if (url.pathname === "/bd-gdrive-chunk") return handleBdGdriveChunk(request, url);
     if (url.pathname === "/bd-speed") return handleBdSpeed(request, url);
     if (url.pathname === "/bd-meta") return handleBdMeta(request, url);
@@ -906,6 +1174,7 @@ export default {
 
     return jsonResp({
       endpoints: [
+        "/bd-gdrive-batch",
         "/bd-gdrive-chunk",
         "/bd-speed",
         "/bd-meta",
